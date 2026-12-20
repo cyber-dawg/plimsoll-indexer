@@ -52,6 +52,8 @@ var Presets = map[string]Preset{
 }
 
 type Config struct {
+	// Profile is the CONFIG_PROFILE in effect, empty when none is selected.
+	Profile string
 	// Network is the preset name the defaults below came from.
 	Network     string
 	DatabaseURL string
@@ -280,7 +282,8 @@ func Load() (Config, error) {
 }
 
 // Validate reads the environment and checks every variable the indexer reads.
-// Apart from the local .env.local overlay (skipped when GO_ENV=production) and
+// Apart from the local .env.local overlay (skipped when GO_ENV=production or
+// CONFIG_PROFILE=prod) and
 // SUPPLY_POSTER_SECRET_FILE it performs no I/O, so callers can inspect and
 // print the Report before touching the database or network. The returned Config
 // holds every value that could be parsed, even when the report contains errors.
@@ -288,6 +291,12 @@ func Validate() (Config, Report) {
 	var rep Report
 	if err := loadEnvLocal(); err != nil {
 		rep.fail(rep.add(envLocalPath, "KEY=VALUE file", "", false, false), err)
+	}
+
+	profile, profileErr := currentProfile()
+	profileField := rep.add("CONFIG_PROFILE", "enum: dev | staging | prod", os.Getenv("CONFIG_PROFILE"), false, false)
+	if profileErr != nil {
+		rep.fail(profileField, profileErr)
 	}
 
 	network := strings.ToLower(envOr("NETWORK", "testnet"))
@@ -299,6 +308,7 @@ func Validate() (Config, Report) {
 	levels := LoadLogLevels()
 
 	c := Config{
+		Profile:              profile.Name,
 		Network:              network,
 		DatabaseURL:          os.Getenv("DATABASE_URL"),
 		DatabasePasswordName: strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
@@ -320,13 +330,16 @@ func Validate() (Config, Report) {
 		LogLevelAPI:          levels.API,
 		LogLevelWorker:       levels.Worker,
 		LogLevelIngest:       levels.Ingest,
-		Environment:          strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", "development"))),
+		Environment:          strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", profile.envOr("ENVIRONMENT", "development")))),
 		KeepAwakeURL:         keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
 	}
 
 	i := rep.add("NETWORK", "enum: testnet | mainnet | standalone", c.Network, false, false)
 	if !knownNetwork {
 		rep.fail(i, fmt.Errorf("NETWORK %q is not one of testnet, mainnet, standalone", c.Network))
+	}
+	for _, err := range profile.checkStrict(c) {
+		rep.fail(profileField, err)
 	}
 
 	i = rep.add("DATABASE_URL", "Postgres URL", c.DatabaseURL, true, true)
@@ -453,7 +466,7 @@ func Validate() (Config, Report) {
 		*f.dst = n
 	}
 
-	retentionValue := envOr("RETENTION_DAYS", "365")
+	retentionValue := profile.envOr("RETENTION_DAYS", "365")
 	i = rep.add("RETENTION_DAYS", "non-negative integer", retentionValue, false, false)
 	retention, err := strconv.Atoi(retentionValue)
 	if err != nil || retention < 0 {
@@ -472,7 +485,7 @@ func Validate() (Config, Report) {
 		{"ENABLE_GRAPHQL", false, &c.GraphQLEnabled},
 	}
 	for _, f := range bools {
-		value := envOr(f.name, strconv.FormatBool(f.def))
+		value := profile.envOr(f.name, strconv.FormatBool(f.def))
 		i := rep.add(f.name, "boolean", value, false, false)
 		enabled, err := strconv.ParseBool(value)
 		if err != nil {
@@ -749,6 +762,7 @@ func (c *Config) ResolveSecrets(ctx context.Context, p secrets.Provider) error {
 // credentials were supplied, never their values.
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
+		slog.String("profile", c.Profile),
 		slog.String("network", c.Network),
 		slog.String("secrets_provider", c.SecretsProvider),
 		slog.Bool("poster_secret_set", c.PosterSecret != ""),
@@ -821,7 +835,9 @@ type LogLevels struct {
 // (LOG_LEVEL_API, LOG_LEVEL_WORKER, LOG_LEVEL_INGEST) from the environment.
 // Unset or empty component variables fall back to LOG_LEVEL.
 func LoadLogLevels() LogLevels {
-	def := envOr("LOG_LEVEL", "info")
+	// An unknown profile is reported by Validate; it has no defaults here.
+	profile, _ := currentProfile()
+	def := profile.envOr("LOG_LEVEL", "info")
 	return LogLevels{
 		Default: def,
 		API:     envOr("LOG_LEVEL_API", def),

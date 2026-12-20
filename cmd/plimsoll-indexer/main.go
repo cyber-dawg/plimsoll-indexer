@@ -75,7 +75,8 @@ func main() {
 		Ingest:  cfg.LogLevelIngest,
 	})
 	build := buildinfo.Get()
-	loggers.base.Info("starting plimsoll-indexer", "version", build.Version, "commit", build.Commit, "go", build.Go)
+	loggers.base.Info("starting plimsoll-indexer", "version", build.Version, "commit", build.Commit, "go", build.Go,
+		"profile", cfg.Profile, "environment", cfg.Environment, "network", cfg.Network)
 	if err := run(cfg, build, loggers); err != nil {
 		loggers.base.Error("indexer stopped", "err", err)
 		os.Exit(1)
