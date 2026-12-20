@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
@@ -68,6 +69,13 @@ type Ingester struct {
 	// ledgers; normal ingestion leaves it nil.
 	OnProgress func(scannedLedger uint32)
 	Metrics    ingestMetrics
+	// Guard, when set, checks that RPC still serves the chain the index was
+	// built from and rolls back if it does not. Ingesters writing to the same
+	// store must share one.
+	Guard *ReorgGuard
+
+	// stored counts the events written by the current pass.
+	stored atomic.Int64
 
 	// mu guards the fields below: contract streams are ingested concurrently.
 	mu sync.Mutex
@@ -78,6 +86,22 @@ type Ingester struct {
 
 // Run pulls every available page once. Call it on a ticker.
 func (in *Ingester) Run(ctx context.Context) error {
+	return in.guarded(ctx, in.run)
+}
+
+// guarded runs one pass under Guard, or on its own without one.
+func (in *Ingester) guarded(ctx context.Context, pass func(context.Context) error) error {
+	if in.Guard == nil {
+		return pass(ctx)
+	}
+	return in.Guard.Do(ctx, func(ctx context.Context) (int, error) {
+		in.stored.Store(0)
+		err := pass(ctx)
+		return int(in.stored.Load()), err
+	})
+}
+
+func (in *Ingester) run(ctx context.Context) error {
 	contractIDs := uniqueStrings(in.ContractIDs)
 	if len(contractIDs) == 0 {
 		return nil
@@ -232,6 +256,7 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 		if err := in.Store.ApplyEvents(ctx, cursorName, resp.Cursor, resp.LatestLedger, raw, decoded); err != nil {
 			return fmt.Errorf("apply events: %w", err)
 		}
+		in.stored.Add(int64(len(raw)))
 		if resp.LatestLedger > 0 {
 			if resp.LatestLedger >= progress.ScannedLedger && progress.ScannedLedger > 0 {
 				metrics.IngestLagLedgers.Set(float64(resp.LatestLedger - progress.ScannedLedger))
@@ -298,6 +323,10 @@ func (in *Ingester) RunReporters(ctx context.Context) error {
 	if in.RegistryID == "" {
 		return errors.New("reporter registry id is not configured")
 	}
+	return in.guarded(ctx, in.runReporters)
+}
+
+func (in *Ingester) runReporters(ctx context.Context) error {
 	progress, err := in.Store.Progress(ctx, reporterCursorName)
 	if err != nil {
 		return fmt.Errorf("read reporter progress: %w", err)
@@ -344,6 +373,7 @@ func (in *Ingester) RunReporters(ctx context.Context) error {
 		if err := in.Store.ApplyEvents(ctx, reporterCursorName, resp.Cursor, resp.LatestLedger, raw, events); err != nil {
 			return fmt.Errorf("apply reporter events: %w", err)
 		}
+		in.stored.Add(int64(len(raw)))
 		if len(events) > 0 {
 			in.Log.Info("indexed reporter events", "count", len(events), "latest_ledger", resp.LatestLedger)
 		}

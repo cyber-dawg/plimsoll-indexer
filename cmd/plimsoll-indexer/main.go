@@ -129,12 +129,14 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	// along the list and the drift monitor compares the endpoints.
 	rpcClients := make([]worker.EventSource, 0, len(cfg.RPCURLs))
 	rpcEndpoints := make(map[string]worker.LedgerSource, len(cfg.RPCURLs))
+	rpcLedgers := make([]worker.LedgerHashSource, 0, len(cfg.RPCURLs))
 	var rpc *rpcclient.Client
 	for _, url := range cfg.RPCURLs {
 		client := rpcclient.NewClient(url, rpcHTTP)
 		defer client.Close()
 		rpcClients = append(rpcClients, client)
 		rpcEndpoints[url] = client
+		rpcLedgers = append(rpcLedgers, client)
 		if rpc == nil {
 			rpc = client
 		}
@@ -176,6 +178,21 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	// Ingest once before the other jobs start, so they see the listed assets.
 	ingestLog := loggers.ingest.With("job", "ingest")
+	// Shared by both ingest loops: a rollback must not race either of them.
+	var reorgGuard *worker.ReorgGuard
+	if cfg.ReorgMaxDepth > 0 {
+		reorgGuard = &worker.ReorgGuard{
+			Sources:  rpcLedgers,
+			URLs:     cfg.RPCURLs,
+			Store:    db,
+			MaxDepth: cfg.ReorgMaxDepth,
+			Interval: cfg.ReorgCheckInterval,
+			Log:      loggers.ingest.With("job", "reorg"),
+			Now:      time.Now,
+		}
+	} else {
+		ingestLog.Info("reorg detection disabled (REORG_MAX_DEPTH=0)")
+	}
 	ingester := &worker.Ingester{
 		RPC:                    rpc,
 		RPCs:                   rpcClients,
@@ -186,6 +203,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
 		Log:                    ingestLog,
+		Guard:                  reorgGuard,
 	}
 	if observations != nil {
 		ingester.Metrics = observations
@@ -210,6 +228,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		RegistryID:  cfg.ReporterRegistryID,
 		StartLedger: cfg.StartLedger,
 		Log:         reportersLog,
+		Guard:       reorgGuard,
 	}
 	if err := reporterIngester.RunReporters(ctx); err != nil {
 		reportersLog.Error("initial reporter ingest failed", "err", err)
