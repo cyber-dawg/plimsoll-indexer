@@ -89,6 +89,11 @@ To change the schema:
    server for the package (the binaries download once, to
    `~/.embedded-postgres-go`) and give each test its own database through
    `newDatabase(t)` or `openStore(t)`. `go test -short ./...` skips them.
+   `TestEveryMigrationRollsBack` picks a new file up by itself: it makes the
+   migration fail after its last statement and checks that nothing is left.
+
+There are no down migrations. A migration that fails rolls back the whole
+upgrade, and one that was applied is undone by a new migration.
 
 `0001_initial.sql` is the schema from before migrations. Its statements are
 `IF NOT EXISTS`, so a database created by an older indexer adopts it without
