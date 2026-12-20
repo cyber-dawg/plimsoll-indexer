@@ -378,11 +378,18 @@ func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int) (ReplayStats
 // in id order. RPC event ids are zero-padded, so id order is chain order.
 func (s *Store) rawEventsAfter(ctx context.Context, after string, limit int) ([]soroban.RawEvent, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version
+		SELECT `+rawEventCols+`
 		FROM raw_events WHERE id > $1 ORDER BY id LIMIT $2`, after, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read raw events: %w", err)
 	}
+	return scanRawEvents(rows)
+}
+
+// rawEventCols are the columns scanRawEvents reads.
+const rawEventCols = `id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version`
+
+func scanRawEvents(rows pgx.Rows) ([]soroban.RawEvent, error) {
 	defer rows.Close()
 	var out []soroban.RawEvent
 	for rows.Next() {
@@ -2266,6 +2273,12 @@ func (s *Store) DeleteEventsFromLedger(ctx context.Context, from uint32) (Reinde
 		return out, fmt.Errorf("delete assets: %w", err)
 	}
 	out.Assets = tag.RowsAffected()
+
+	// The operator asked for these ledgers to be read again, whatever chain
+	// they are on now, so their old hashes must not stop ingestion.
+	if _, err := tx.Exec(ctx, `DELETE FROM ledger_checkpoints WHERE ledger >= $1`, int64(from)); err != nil {
+		return out, fmt.Errorf("delete ledger checkpoints: %w", err)
+	}
 
 	if _, err := tx.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
 		return out, fmt.Errorf("refresh latest_coverage after reindex delete: %w", err)
