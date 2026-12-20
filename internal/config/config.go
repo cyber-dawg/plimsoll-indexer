@@ -135,6 +135,14 @@ type Config struct {
 	// instead of waiting for the next reconcile pass.
 	ReporterInterval time.Duration
 
+	// ReorgMaxDepth is how many ledgers ingestion may roll back on its own when
+	// RPC serves a different chain than the one indexed. Zero turns the check
+	// off.
+	ReorgMaxDepth uint32
+	// ReorgCheckInterval is how often the chain is checked while no events
+	// arrive.
+	ReorgCheckInterval time.Duration
+
 	// HTTPKeepAlive is how long an idle connection to Horizon or Soroban RPC
 	// is kept open for reuse. Both are called several times a tick, so
 	// connection reuse avoids a TLS handshake per call.
@@ -382,6 +390,15 @@ func Validate() (Config, Report) {
 		c.IngestWorkers = workers
 	}
 
+	depthValue := envOr("REORG_MAX_DEPTH", "720")
+	i = rep.add("REORG_MAX_DEPTH", "uint32; 0 disables the check", depthValue, false, false)
+	depth, err := strconv.ParseUint(depthValue, 10, 32)
+	if err != nil {
+		rep.fail(i, fmt.Errorf("REORG_MAX_DEPTH %q is not a uint32", depthValue))
+	} else {
+		c.ReorgMaxDepth = uint32(depth)
+	}
+
 	i = rep.add("SECRETS_PROVIDER", "enum: env | ssm | gcp", c.SecretsProvider, false, false)
 	switch c.SecretsProvider {
 	case secrets.Env, secrets.SSM, secrets.GCP:
@@ -620,6 +637,7 @@ func (c *Config) loadDurations(rep *Report) {
 		{name: "WEBHOOK_INTERVAL", def: "1m", dst: &c.WebhookInterval},
 		{name: "KEEP_AWAKE_INTERVAL", def: "10m", dst: &c.KeepAwakeInterval, external: true},
 		{name: "REPORTER_INTERVAL", def: "5s", dst: &c.ReporterInterval},
+		{name: "REORG_CHECK_INTERVAL", def: "1m", dst: &c.ReorgCheckInterval, external: true},
 		{name: "HTTP_KEEPALIVE_TIMEOUT", def: "90s", dst: &c.HTTPKeepAlive},
 		{name: "REPORTER_STALE_THRESHOLD", def: "720h", dst: &c.ReporterStaleThreshold, zeroDisables: true},
 		{name: "SHUTDOWN_TIMEOUT", def: "30s", dst: &c.ShutdownTimeout},
