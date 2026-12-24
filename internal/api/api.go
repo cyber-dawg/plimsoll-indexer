@@ -47,6 +47,8 @@ type Reader interface {
 	ListAssets(ctx context.Context) ([]coverage.Asset, error)
 	SearchAssets(ctx context.Context, q string) ([]coverage.Asset, error)
 	GetAsset(ctx context.Context, sac string) (coverage.Asset, error)
+	// GetAssets returns the listed assets among sacs, in no particular order.
+	GetAssets(ctx context.Context, sacs []string) ([]coverage.Asset, error)
 	BatchCoverage(ctx context.Context, sacs []string) (map[string]store.CoverageData, error)
 	LatestSupply(ctx context.Context, sac string) (*coverage.Supply, error)
 	LatestSupplies(ctx context.Context, sacs []string) (map[string]*coverage.Supply, error)
@@ -70,6 +72,8 @@ type Reader interface {
 	// ContractCodeEpochs backs /v1/contracts/{contract}/versions (#283).
 	ContractCodeEpochs(ctx context.Context, contract string) ([]store.CodeEpoch, error)
 	Disputes(ctx context.Context, sac, status string, limit, offset int) ([]coverage.Dispute, error)
+	// ListDisputes backs /v1/disputes, across every asset (#361).
+	ListDisputes(ctx context.Context, f store.DisputeFilter, limit, offset int) ([]coverage.Dispute, error)
 	Reporters(ctx context.Context, includeDeleted bool) ([]coverage.Reporter, error)
 	Breakdown(ctx context.Context, hash string) ([]byte, error)
 	Attestation(ctx context.Context, sac string) (store.Attestation, error)
@@ -80,6 +84,7 @@ type Reader interface {
 	Stats(ctx context.Context, dayStart time.Time) (store.Stats, error)
 	GetVault(ctx context.Context, sac string) (coverage.Vault, error)
 	LatestIssuerToml(ctx context.Context, issuer string) (coverage.IssuerTomlSnapshot, error)
+	ReporterReports(ctx context.Context, address string) ([]store.ReporterReportRow, error)
 }
 
 // CoverageWebhookStore is what the API needs to manage coverage threshold
@@ -149,6 +154,18 @@ type Server struct {
 	CoverageWebhooks     CoverageWebhookStore
 	WebhookSigningSecret string
 
+	// ReporterSuspensions enables the local reporter suspension endpoint.
+	// Suspensions are administrative metadata and never change contract state.
+	ReporterSuspensions interface {
+		SuspendReporter(context.Context, string, time.Time) error
+	}
+
+	// APIKeyAuthEnabled protects premium routes with the X-Api-Key header.
+	// APIKeyValidator checks a presented key; when it is nil, protected routes
+	// answer 503 rather than falling open.
+	APIKeyAuthEnabled bool
+	APIKeyValidator   APIKeyValidator
+
 	// Changelog is the breaking-change history served at /v1/changelog. It is
 	// loaded from the hand-maintained CHANGELOG.yaml at start-up.
 	Changelog []changelog.Entry
@@ -162,6 +179,10 @@ type Server struct {
 	// Done, when closed, ends streaming handlers so graceful shutdown does
 	// not wait on connections that never go idle.
 	Done <-chan struct{}
+
+	// RateLimit, when set, applies per-IP and per-API-key limits to every
+	// request. Nil disables rate limiting.
+	RateLimit *RateLimiter
 
 	// Gauges are the figures the workers publish, such as RPC ledger drift.
 	// Metrics is the ingest, poster and request instrumentation METRICS_ENABLED
@@ -216,9 +237,17 @@ func (s *Server) Handler() http.Handler {
 		if rt.ServedBy != "" {
 			continue
 		}
-		mux.HandleFunc(rt.Method+" "+rt.Pattern, func(w http.ResponseWriter, r *http.Request) {
+		var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rt.Handle(s, w, r)
 		})
+		if rt.Premium && s.APIKeyAuthEnabled {
+			handler = APIKeyMiddleware(s.APIKeyValidator, s.Log, handler)
+		}
+		if strings.HasPrefix(rt.Pattern, "/v1/") {
+			mux.Handle(rt.Method+" "+rt.Pattern, deprecatedV1(handler))
+		} else {
+			mux.Handle(rt.Method+" "+rt.Pattern, handler)
+		}
 	}
 	// The documentation page also answers with a trailing slash.
 	mux.HandleFunc("GET /docs/{$}", s.docsUI)
@@ -231,11 +260,27 @@ func (s *Server) Handler() http.Handler {
 	if s.Metrics != nil {
 		h = s.Metrics.Middleware(h)
 	}
+	if s.RateLimit != nil {
+		h = s.RateLimit.Middleware(h)
+	}
 	return s.compress(s.cors(errorEnvelope(h)))
+}
+
+func deprecatedV1(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Deprecation", "true")
+		successor := strings.Replace(r.URL.Path, "/v1/", "/v2/", 1)
+		w.Header().Set("Link", "<"+successor+">; rel=\"successor-version\"")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) compress(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		cw := &compressionWriter{
 			ResponseWriter: w,
 			encoding:       acceptedEncoding(strings.Join(r.Header.Values("Accept-Encoding"), ",")),
@@ -319,6 +364,30 @@ type seriesJSON struct {
 	From     time.Time         `json:"from"`
 	To       time.Time         `json:"to"`
 	Points   []seriesPointJSON `json:"points"`
+}
+
+// tierHistoryReader is implemented by stores that can return every report for
+// an asset in posting order. Stores without it fall back to the paged report
+// history so older fakes and implementations keep working.
+type tierHistoryReader interface {
+	TierHistoryReports(ctx context.Context, sac string) ([]coverage.Report, error)
+}
+
+type tierChangeJSON struct {
+	At           time.Time `json:"at"`
+	Tier         string    `json:"tier"`
+	PreviousTier *string   `json:"previous_tier"`
+	Reporter     string    `json:"reporter"`
+	AsOf         time.Time `json:"as_of"`
+	PostedAt     time.Time `json:"posted_at"`
+	DocURI       string    `json:"doc_uri"`
+	Source       string    `json:"source"`
+}
+
+type tierHistoryJSON struct {
+	SAC     string           `json:"sac"`
+	MinTier string           `json:"min_tier"`
+	Changes []tierChangeJSON `json:"changes"`
 }
 
 type statsJSON struct {
@@ -1007,24 +1076,9 @@ func (s *Server) headAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) batchCoverage(w http.ResponseWriter, r *http.Request) {
-	const maxAssets = 50
-	const maxBodyBytes = 4096
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil || len(body) > maxBodyBytes {
-		writeError(w, http.StatusBadRequest, codeInvalidBody, "request body must be a JSON array of 1 to 50 SAC addresses")
+	sacs, ok := parseSACBatch(w, r)
+	if !ok {
 		return
-	}
-	var sacs []string
-	if err := json.Unmarshal(body, &sacs); err != nil || len(sacs) == 0 || len(sacs) > maxAssets {
-		writeError(w, http.StatusBadRequest, codeInvalidBody, "request body must be a JSON array of 1 to 50 SAC addresses")
-		return
-	}
-	for _, sac := range sacs {
-		if !strkey.IsValidContractAddress(sac) {
-			writeError(w, http.StatusBadRequest, codeInvalidSAC, "each asset must be a contract strkey")
-			return
-		}
 	}
 
 	data, err := s.Store.BatchCoverage(r.Context(), sacs)
@@ -1188,6 +1242,58 @@ func (s *Server) reportHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	writeJSON(w, http.StatusOK, map[string]any{"reports": out})
+}
+
+// tierHistory reports every time the tier coverage selects for an asset
+// changed, oldest change first, for reports of at least min_tier.
+func (s *Server) tierHistory(w http.ResponseWriter, r *http.Request) {
+	sac, ok := parseSAC(w, r)
+	if !ok {
+		return
+	}
+	minTier, ok := parseTier(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireAsset(w, r, sac) {
+		return
+	}
+	var (
+		reports []coverage.Report
+		err     error
+	)
+	if reader, ok := s.Store.(tierHistoryReader); ok {
+		reports, err = reader.TierHistoryReports(r.Context(), sac)
+	} else {
+		reports, err = s.Store.ReportHistory(r.Context(), sac, 1000)
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	transitions := coverage.TierHistory(reports, minTier)
+	out := tierHistoryJSON{
+		SAC:     sac,
+		MinTier: coverage.TierName(minTier),
+		Changes: make([]tierChangeJSON, 0, len(transitions)),
+	}
+	for _, tr := range transitions {
+		item := tierChangeJSON{
+			At:       tr.At.UTC(),
+			Tier:     coverage.TierName(tr.Tier),
+			Reporter: tr.Report.Reporter,
+			AsOf:     tr.Report.AsOf.UTC(),
+			PostedAt: tr.Report.PostedAt.UTC(),
+			DocURI:   tr.Report.DocURI,
+			Source:   tr.Report.Source,
+		}
+		if tr.PreviousTier != 0 {
+			prev := coverage.TierName(tr.PreviousTier)
+			item.PreviousTier = &prev
+		}
+		out.Changes = append(out.Changes, item)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // covered answers the contract's is_covered question for one asset, with the
@@ -1540,6 +1646,191 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 		body["next_offset"] = *next
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// reporterContributions lists every asset where this reporter has posted a
+// reserve report, along with their per-asset coverage share (bps) and tier.
+// This is useful for credentialing/whitelisting a reporter's coverage across
+// the protocol.
+func (s *Server) reporterContributions(w http.ResponseWriter, r *http.Request) {
+	address := r.PathValue("address")
+	if address == "" {
+		writeErrorMessage(w, http.StatusBadRequest, "address parameter is required")
+		return
+	}
+	minTier, ok := parseTier(w, r)
+	if !ok {
+		return
+	}
+	minBps, ok := parseMinBps(w, r)
+	if !ok {
+		return
+	}
+	limit, ok := parseLimit(w, r)
+	if !ok {
+		return
+	}
+	offset, ok := parseOffset(w, r)
+	if !ok {
+		return
+	}
+
+	// Get all reserve reports for this reporter using the store
+	reports, err := s.Store.ReporterReports(r.Context(), address)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+
+	type contribution = store.ReporterReportRow
+
+	// Collect unique SACs, keeping the newest report per asset.
+	sacSet := make(map[string]bool)
+	contributions := make([]contribution, 0, len(reports))
+	for _, c := range reports {
+		if !sacSet[c.SAC] {
+			sacSet[c.SAC] = true
+			contributions = append(contributions, c)
+		}
+	}
+
+	if len(contributions) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"contributions": []any{},
+			"total_assets":  0,
+		})
+		return
+	}
+
+	// Get supplies for all SACs
+	supplies, err := s.Store.LatestSupplies(r.Context(), func() []string {
+		sacs := make([]string, 0, len(contributions))
+		for _, c := range contributions {
+			sacs = append(sacs, c.SAC)
+		}
+		return sacs
+	}())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+
+	// Filter by min_bps and min_tier
+	var filtered []contribution
+	for _, c := range contributions {
+		// Check tier filter
+		if uint32(minTier) > 0 && c.Tier < uint32(minTier) {
+			continue
+		}
+		// Get supply for this SAC
+		sp, ok := supplies[c.SAC]
+		if !ok || sp == nil || sp.Amount.Sign() <= 0 {
+			if minBps > 0 {
+				continue
+			}
+		}
+		if sp != nil && sp.Amount.Sign() > 0 {
+			amount, err := store.ParseAmount(c.Amount)
+			if err != nil {
+				continue
+			}
+			bps := coverage.BPS(amount, sp.Amount)
+			if uint32(minBps) > 0 && bps < uint32(minBps) {
+				continue
+			}
+		}
+		filtered = append(filtered, c)
+	}
+
+	// Paginate
+	page, next := pageOf(filtered, limit, offset)
+	outContribs := make([]map[string]any, 0, len(page))
+	for _, c := range page {
+		sp, ok := supplies[c.SAC]
+		var bps *uint32
+		if ok && sp != nil && sp.Amount.Sign() > 0 {
+			amount, err := store.ParseAmount(c.Amount)
+			if err == nil {
+				b := coverage.BPS(amount, sp.Amount)
+				bpsPtr := b
+				bps = &bpsPtr
+			}
+		}
+		point := map[string]any{
+			"sac":      c.SAC,
+			"code":     "",
+			"issuer":   "",
+			"tier":     c.Tier,
+			"bps":      bps,
+			"as_of":    c.AsOf.UTC().Format(time.RFC3339),
+			"reporter": c.Reporter,
+			"doc_uri":  c.DocURI,
+		}
+		outContribs = append(outContribs, point)
+	}
+
+	totalAssets := len(contributions)
+	body := map[string]any{"contributions": outContribs, "total_assets": totalAssets}
+	if next != nil {
+		body["next_offset"] = *next
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+type suspendReporterRequest struct {
+	SuspendedUntil string `json:"suspended_until"`
+}
+
+func (s *Server) suspendReporter(w http.ResponseWriter, r *http.Request) {
+	if s.ReporterSuspensions == nil || s.WebhookAdminToken == "" {
+		writeError(w, http.StatusServiceUnavailable, codeReporterSuspensionUnavailable,
+			"reporter suspension is not configured")
+		return
+	}
+	const prefix = "Bearer "
+	auth := r.Header.Get("Authorization")
+	token := ""
+	if strings.HasPrefix(auth, prefix) {
+		token = strings.TrimSpace(auth[len(prefix):])
+	}
+	if !sameToken(token, s.WebhookAdminToken) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, codeUnauthorized, "invalid admin token")
+		return
+	}
+	address := r.PathValue("address")
+	if !strkey.IsValidEd25519PublicKey(address) {
+		writeError(w, http.StatusBadRequest, codeInvalidReporterAddress,
+			"address must be a Stellar account public key")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
+	var req suspendReporterRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, codeInvalidBody,
+			"body must be a JSON object with suspended_until")
+		return
+	}
+	until, err := time.Parse(time.RFC3339, req.SuspendedUntil)
+	if err != nil || !until.After(s.Now()) {
+		writeError(w, http.StatusBadRequest, codeInvalidBody,
+			"suspended_until must be a future RFC3339 timestamp")
+		return
+	}
+	until = until.UTC()
+	if err := s.ReporterSuspensions.SuspendReporter(r.Context(), address, until); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, codeReporterNotFound, "active reporter not found")
+			return
+		}
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"address":         address,
+		"status":          "suspended",
+		"suspended_until": until.Format(time.RFC3339),
+	})
 }
 
 // coveredAssets lists only the assets whose current coverage passes the same
@@ -2511,7 +2802,7 @@ func parseAuditCursor(token string) (*store.AuditCursor, bool) {
 
 // corsAllowHeaders and corsMaxAge are advertised on preflight responses.
 const (
-	corsAllowHeaders = "Authorization, Content-Type"
+	corsAllowHeaders = "Authorization, Content-Type, X-Api-Key"
 	corsMaxAge       = "600"
 )
 
@@ -2730,44 +3021,46 @@ const (
 // Error codes are part of the API: clients match them literally, so renaming
 // one is a breaking change.
 const (
-	codeNotFound              = "not_found"
-	codeMethodNotAllowed      = "method_not_allowed"
-	codeInvalidSAC            = "invalid_sac"
-	codeAssetNotListed        = "asset_not_listed"
-	codeInvalidBreakdownHash  = "invalid_breakdown_hash"
-	codeBreakdownNotFound     = "breakdown_not_found"
-	codeCoverageNotFound      = "coverage_not_found"
-	codeInvalidMinTier        = "invalid_min_tier"
-	codeInvalidLimit          = "invalid_limit"
-	codeInvalidDate           = "invalid_date"
-	codeInvalidOffset         = "invalid_offset"
-	codeInvalidStatus         = "invalid_status"
-	codeInvalidMinBps         = "invalid_min_bps"
-	codeInvalidMaxAge         = "invalid_max_age"
-	codeInvalidCursor         = "invalid_cursor"
-	codeInvalidTier           = "invalid_tier"
-	codeInvalidActive         = "invalid_active"
-	codeInvalidSort           = "invalid_sort"
-	codeInvalidOrder          = "invalid_order"
-	codeInvalidBody           = "invalid_body"
-	codeInvalidDateRange      = "invalid_date_range"
-	codeInvalidWebhookURL     = "invalid_webhook_url"
-	codeInvalidWebhookID      = "invalid_webhook_id"
-	codeWebhookNotFound       = "webhook_not_found"
-	codeWebhookLimitReached   = "webhook_limit_reached"
-	codeWebhookForbidden      = "webhook_forbidden"
-	codeWebhooksNotConfigured = "webhooks_not_configured"
-	codeUnauthorized          = "unauthorized"
-	codeAuthUnavailable       = "auth_unavailable"
-	codeInternal              = "internal_error"
-	codeAPIAuthNotConfigured  = "api_auth_not_configured"
-	codeDBUnavailable         = "db_unavailable"
-	codeProgressUnavailable   = "progress_unavailable"
-	codeVaultNotFound         = "vault_not_found"
-	codeInvalidIssuer         = "invalid_issuer"
-	codeIssuerTomlNotFound    = "issuer_toml_not_found"
-	codeInvalidCovered        = "invalid_covered"
-	codeInvalidIncludeDeleted = "invalid_include_deleted"
+	codeNotFound                      = "not_found"
+	codeMethodNotAllowed              = "method_not_allowed"
+	codeInvalidSAC                    = "invalid_sac"
+	codeAssetNotListed                = "asset_not_listed"
+	codeInvalidBreakdownHash          = "invalid_breakdown_hash"
+	codeBreakdownNotFound             = "breakdown_not_found"
+	codeCoverageNotFound              = "coverage_not_found"
+	codeInvalidMinTier                = "invalid_min_tier"
+	codeInvalidLimit                  = "invalid_limit"
+	codeInvalidDate                   = "invalid_date"
+	codeInvalidOffset                 = "invalid_offset"
+	codeInvalidStatus                 = "invalid_status"
+	codeInvalidMinBps                 = "invalid_min_bps"
+	codeInvalidMaxAge                 = "invalid_max_age"
+	codeInvalidCursor                 = "invalid_cursor"
+	codeInvalidTier                   = "invalid_tier"
+	codeInvalidActive                 = "invalid_active"
+	codeInvalidSort                   = "invalid_sort"
+	codeInvalidOrder                  = "invalid_order"
+	codeInvalidBody                   = "invalid_body"
+	codeInvalidDateRange              = "invalid_date_range"
+	codeInvalidWebhookURL             = "invalid_webhook_url"
+	codeInvalidWebhookID              = "invalid_webhook_id"
+	codeWebhookNotFound               = "webhook_not_found"
+	codeWebhookLimitReached           = "webhook_limit_reached"
+	codeWebhookForbidden              = "webhook_forbidden"
+	codeWebhooksNotConfigured         = "webhooks_not_configured"
+	codeUnauthorized                  = "unauthorized"
+	codeReporterSuspensionUnavailable = "reporter_suspension_unavailable"
+	codeAuthUnavailable               = "auth_unavailable"
+	codeInternal                      = "internal_error"
+	codeAPIAuthNotConfigured          = "api_auth_not_configured"
+	codeDBUnavailable                 = "db_unavailable"
+	codeProgressUnavailable           = "progress_unavailable"
+	codeVaultNotFound                 = "vault_not_found"
+	codeInvalidIssuer                 = "invalid_issuer"
+	codeIssuerTomlNotFound            = "issuer_toml_not_found"
+	codeInvalidCovered                = "invalid_covered"
+	codeInvalidIncludeDeleted         = "invalid_include_deleted"
+	codeRateLimited                   = "rate_limited"
 )
 
 func parseMinBps(w http.ResponseWriter, r *http.Request) (uint32, bool) {

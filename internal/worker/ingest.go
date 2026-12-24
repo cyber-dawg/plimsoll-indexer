@@ -12,10 +12,12 @@ import (
 	"time"
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+	"go.opentelemetry.io/otel"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 )
 
 const (
@@ -41,7 +43,12 @@ type eventSource = EventSource
 type eventStore interface {
 	Progress(ctx context.Context, name string) (store.Progress, error)
 	ApplyEvents(ctx context.Context, name, cursor string, ledger uint32, raw []soroban.RawEvent, events []any) error
+	TryIngestStreamLock(ctx context.Context, name string) (func(), bool, error)
 	LatestReporterReports(ctx context.Context) ([]store.ReporterLatestReport, error)
+}
+
+type writeCapacityStore interface {
+	WaitForWriteCapacity(ctx context.Context) error
 }
 
 type ingestMetrics interface {
@@ -67,15 +74,14 @@ type Ingester struct {
 	// OnProgress, when set, is called after each page with the ledger the
 	// scan has reached. Reindex uses it to report progress every 1 000
 	// ledgers; normal ingestion leaves it nil.
-	OnProgress func(scannedLedger uint32)
-	Metrics    ingestMetrics
-	// Guard, when set, checks that RPC still serves the chain the index was
-	// built from and rolls back if it does not. Ingesters writing to the same
-	// store must share one.
-	Guard *ReorgGuard
-
-	// stored counts the events written by the current pass.
-	stored atomic.Int64
+	OnProgress           func(scannedLedger uint32)
+	Metrics              ingestMetrics
+	SupplyDropNotifier   supplyDropNotifier
+	SupplyDropDispatcher *webhook.Dispatcher
+	// Events selects the event types decoded into typed rows. Every event is
+	// still kept in raw_events, so a wider filter can be applied later with
+	// replay.
+	Events soroban.EventFilter
 
 	// mu guards the fields below: contract streams are ingested concurrently.
 	mu sync.Mutex
@@ -85,23 +91,10 @@ type Ingester struct {
 }
 
 // Run pulls every available page once. Call it on a ticker.
-func (in *Ingester) Run(ctx context.Context) error {
-	return in.guarded(ctx, in.run)
-}
+func (in *Ingester) Run(ctx context.Context) (spanErr error) {
+	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "ingest.run")
+	defer func() { finishWorkerSpan(span, spanErr) }()
 
-// guarded runs one pass under Guard, or on its own without one.
-func (in *Ingester) guarded(ctx context.Context, pass func(context.Context) error) error {
-	if in.Guard == nil {
-		return pass(ctx)
-	}
-	return in.Guard.Do(ctx, func(ctx context.Context) (int, error) {
-		in.stored.Store(0)
-		err := pass(ctx)
-		return int(in.stored.Load()), err
-	})
-}
-
-func (in *Ingester) run(ctx context.Context) error {
 	contractIDs := uniqueStrings(in.ContractIDs)
 	if len(contractIDs) == 0 {
 		return nil
@@ -187,6 +180,16 @@ func uniqueStrings(values []string) []string {
 }
 
 func (in *Ingester) runStream(ctx context.Context, cursorName string, contractIDs []string, fallback store.Progress) error {
+	unlock, acquired, err := in.Store.TryIngestStreamLock(ctx, cursorName)
+	if err != nil {
+		return fmt.Errorf("lock ingest stream %s: %w", cursorName, err)
+	}
+	if !acquired {
+		in.Log.Info("ingest stream is owned by another worker; skipping", "stream", cursorName)
+		return nil
+	}
+	defer unlock()
+
 	progress, err := in.Store.Progress(ctx, cursorName)
 	if err != nil {
 		return fmt.Errorf("read progress for %s: %w", cursorName, err)
@@ -231,6 +234,9 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 			req.StartLedger = start
 		}
 
+		if err := in.waitForWriteCapacity(ctx); err != nil {
+			return err
+		}
 		resp, err := in.getEvents(ctx, req)
 		if err != nil {
 			// A cursor older than RPC's retention window is refused, and
@@ -249,14 +255,18 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 			}
 			return fmt.Errorf("getEvents: %w", err)
 		}
-		raw, decoded, err := decodePage(resp.Events)
+		raw, decoded, err := decodePage(resp.Events, in.Events)
+		if err != nil {
+			return err
+		}
+		supplyDrops, err := in.findSupplyDrops(ctx, decoded)
 		if err != nil {
 			return err
 		}
 		if err := in.Store.ApplyEvents(ctx, cursorName, resp.Cursor, resp.LatestLedger, raw, decoded); err != nil {
 			return fmt.Errorf("apply events: %w", err)
 		}
-		in.stored.Add(int64(len(raw)))
+		in.notifySupplyDrops(ctx, supplyDrops)
 		if resp.LatestLedger > 0 {
 			if resp.LatestLedger >= progress.ScannedLedger && progress.ScannedLedger > 0 {
 				metrics.IngestLagLedgers.Set(float64(resp.LatestLedger - progress.ScannedLedger))
@@ -308,6 +318,21 @@ func (in *Ingester) countEvents(events []any) {
 	}
 }
 
+func (in *Ingester) waitForWriteCapacity(ctx context.Context) error {
+	gate, ok := in.Store.(writeCapacityStore)
+	if !ok {
+		return nil
+	}
+	start := time.Now()
+	if err := gate.WaitForWriteCapacity(ctx); err != nil {
+		return fmt.Errorf("wait for database write capacity: %w", err)
+	}
+	if waited := time.Since(start); waited >= 100*time.Millisecond && in.Log != nil {
+		in.Log.Info("paused ingestion while database write pool was full", "waited", waited)
+	}
+	return nil
+}
+
 // RunReporters indexes reporter_set and reporter_revoked events from the
 // registry contract on their own cursor.
 //
@@ -319,14 +344,23 @@ func (in *Ingester) countEvents(events []any) {
 // within one ledger of registration. Writing the same event twice is
 // harmless: rows are keyed by event id and reporter changes are ordered by
 // ledger.
-func (in *Ingester) RunReporters(ctx context.Context) error {
+func (in *Ingester) RunReporters(ctx context.Context) (spanErr error) {
+	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "ingest.reporters")
+	defer func() { finishWorkerSpan(span, spanErr) }()
+
 	if in.RegistryID == "" {
 		return errors.New("reporter registry id is not configured")
 	}
-	return in.guarded(ctx, in.runReporters)
-}
+	unlock, acquired, err := in.Store.TryIngestStreamLock(ctx, reporterCursorName)
+	if err != nil {
+		return fmt.Errorf("lock reporter stream: %w", err)
+	}
+	if !acquired {
+		in.Log.Info("reporter stream is owned by another worker; skipping")
+		return nil
+	}
+	defer unlock()
 
-func (in *Ingester) runReporters(ctx context.Context) error {
 	progress, err := in.Store.Progress(ctx, reporterCursorName)
 	if err != nil {
 		return fmt.Errorf("read reporter progress: %w", err)
@@ -355,6 +389,9 @@ func (in *Ingester) runReporters(ctx context.Context) error {
 			req.StartLedger = start
 		}
 
+		if err := in.waitForWriteCapacity(ctx); err != nil {
+			return err
+		}
 		resp, err := in.getEvents(ctx, req)
 		if err != nil {
 			if cursor != "" && !recovered && outsideRetention(err) {
@@ -365,7 +402,7 @@ func (in *Ingester) runReporters(ctx context.Context) error {
 			}
 			return fmt.Errorf("getEvents for reporters: %w", err)
 		}
-		raw, decoded, err := decodePage(resp.Events)
+		raw, decoded, err := decodePage(resp.Events, in.Events)
 		if err != nil {
 			return err
 		}
@@ -444,19 +481,19 @@ func outsideRetention(err error) bool {
 }
 
 // decodePage turns one page of RPC events into the typed events this indexer
-// stores. raw keeps every event in the page, including the ones the decoder
-// does not track, so they can be decoded later (see store.ReplayRawEvents).
+// stores. raw keeps every event in the page, including the ones filter leaves
+// out or the decoder does not track, so they can be decoded later (see store.ReplayRawEvents).
 //
 // Every event a page carries is kept. RPC used to mark events raised by calls
 // that later failed with inSuccessfulContractCall=false, and stopped sending
 // the field once it only ever returned events from successful calls. Filtering
 // on it silently dropped every event once the field went missing, which wedged
 // ingestion, so the filter is gone rather than defaulted either way.
-func decodePage(events []protocol.EventInfo) ([]soroban.RawEvent, []any, error) {
+func decodePage(events []protocol.EventInfo, filter soroban.EventFilter) ([]soroban.RawEvent, []any, error) {
 	raw := make([]soroban.RawEvent, 0, len(events))
 	decoded := make([]any, 0, len(events))
 	for _, e := range events {
-		ev, err := soroban.Decode(e)
+		ev, err := filter.Decode(e)
 		if err != nil {
 			return nil, nil, err
 		}
