@@ -86,6 +86,9 @@ func setBase(t *testing.T) {
 		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
 		"DATABASE_READ_REPLICA_URL", "DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME",
 		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
+		"INGEST_BATCH_SIZE", "CORS_ORIGINS", "DB_QUERY_TIMEOUT", "DB_READ_TIMEOUT", "DB_WRITE_TIMEOUT",
+		"DB_MIGRATION_TIMEOUT", "DB_PING_TIMEOUT", "DB_QUERY_TIMEOUT_READ", "DB_QUERY_TIMEOUT_WRITE",
+		"DB_QUERY_TIMEOUT_MIGRATION",
 		"COVERAGE_GAP_LEDGERS",
 		"RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED",
 		"RATE_LIMIT_PER_IP", "RATE_LIMIT_IP", "RATE_LIMIT_REQUESTS_PER_IP",
@@ -95,6 +98,7 @@ func setBase(t *testing.T) {
 		"RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM", "RATE_LIMIT_KEY_PER_MINUTE",
 		"RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY",
 		"RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD",
+		"RPC_FAILOVER_COOLDOWN", "MAX_REQUEST_BODY_BYTES", "QUERY_CACHE_TTL", "QUERY_CACHE_TTLS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -993,6 +997,52 @@ func TestEnvExampleDocumentsEveryVariable(t *testing.T) {
 	}
 }
 
+func TestRequestLimitsAndQueryCache(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxRequestBodyBytes != 1<<20 {
+		t.Errorf("MaxRequestBodyBytes = %d, want 1 MiB", got.MaxRequestBodyBytes)
+	}
+	if got.QueryCacheTTL != 30*time.Second {
+		t.Errorf("QueryCacheTTL = %s, want 30s", got.QueryCacheTTL)
+	}
+	if got.RPCFailoverCooldown != 30*time.Second {
+		t.Errorf("RPCFailoverCooldown = %s, want 30s", got.RPCFailoverCooldown)
+	}
+
+	setBase(t)
+	t.Setenv("MAX_REQUEST_BODY_BYTES", "2048")
+	t.Setenv("QUERY_CACHE_TTL", "15s")
+	t.Setenv("QUERY_CACHE_TTLS", "/v1/stats=60s, /v1/assets=0s")
+	t.Setenv("RPC_FAILOVER_COOLDOWN", "0")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxRequestBodyBytes != 2048 || got.QueryCacheTTL != 15*time.Second || got.RPCFailoverCooldown != 0 {
+		t.Fatalf("unexpected limits: body=%d ttl=%s cooldown=%s", got.MaxRequestBodyBytes, got.QueryCacheTTL, got.RPCFailoverCooldown)
+	}
+	if got.QueryCacheTTLs["/v1/stats"] != time.Minute || got.QueryCacheTTLs["/v1/assets"] != 0 {
+		t.Fatalf("QueryCacheTTLs = %v", got.QueryCacheTTLs)
+	}
+
+	for _, tc := range []struct{ name, value string }{
+		{"MAX_REQUEST_BODY_BYTES", "-1"},
+		{"QUERY_CACHE_TTL", "nope"},
+		{"QUERY_CACHE_TTLS", "bad-pattern"},
+		{"RPC_FAILOVER_COOLDOWN", "-1s"},
+	} {
+		setBase(t)
+		t.Setenv(tc.name, tc.value)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.name) {
+			t.Errorf("%s=%q: want an error naming it, got %v", tc.name, tc.value, err)
+		}
+	}
+}
+
 // TestPostingEnabled verifies the PostingEnabled predicate.
 func TestPostingEnabled(t *testing.T) {
 	setBase(t)
@@ -1405,6 +1455,42 @@ func TestDatabasePoolAndMigrationConfiguration(t *testing.T) {
 		"DATABASE_POOL_MAX_CONNS":          "-1",
 		"DATABASE_POOL_MAX_CONN_IDLE_TIME": "-5m",
 		"DATABASE_AUTO_MIGRATE":            "maybe",
+	} {
+		t.Run(name, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(name, value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s=%q: err = %v, want an error naming it", name, value, err)
+			}
+		})
+	}
+}
+
+func TestDatabaseRetryConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseConnectRetries != 5 || got.DatabaseRetryBaseDelay != 200*time.Millisecond || got.DatabaseRetryMaxDelay != 5*time.Second {
+		t.Fatalf("defaults = attempts %d, base %v, max %v", got.DatabaseConnectRetries, got.DatabaseRetryBaseDelay, got.DatabaseRetryMaxDelay)
+	}
+
+	t.Setenv("DATABASE_CONNECT_RETRIES", "8")
+	t.Setenv("DATABASE_RETRY_BASE_DELAY", "1s")
+	t.Setenv("DATABASE_RETRY_MAX_DELAY", "30s")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseConnectRetries != 8 || got.DatabaseRetryBaseDelay != time.Second || got.DatabaseRetryMaxDelay != 30*time.Second {
+		t.Fatalf("configured = attempts %d, base %v, max %v", got.DatabaseConnectRetries, got.DatabaseRetryBaseDelay, got.DatabaseRetryMaxDelay)
+	}
+
+	for name, value := range map[string]string{
+		"DATABASE_CONNECT_RETRIES":  "-1",
+		"DATABASE_RETRY_BASE_DELAY": "-1s",
+		"DATABASE_RETRY_MAX_DELAY":  "soon",
 	} {
 		t.Run(name, func(t *testing.T) {
 			setBase(t)

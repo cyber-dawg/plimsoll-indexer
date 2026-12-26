@@ -156,13 +156,20 @@ func TestEveryMigrationRollsBack(t *testing.T) {
 		}
 	}
 
-	// Failing and retrying every migration ends where a fresh database does.
-	fresh := testPool(t, newDatabase(t))
-	if err := migrate(ctx, fresh, migrationsFS()); err != nil {
+	// Failing and retrying every migration ends where a clean upgrade does. It
+	// upgrades the same rows: 0017 creates a partition for each month they span.
+	clean := testPool(t, newDatabase(t))
+	if err := migrate(ctx, clean, migrationsUpTo(t, 1)); err != nil {
 		t.Fatal(err)
 	}
-	if d := schemaDiff(catalogOf(t, p), catalogOf(t, fresh)); len(d) > 0 {
-		t.Errorf("schema differs from a fresh database:\n%s", strings.Join(d, "\n"))
+	if _, err := clean.Exec(ctx, rollbackSeed); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, clean, migrationsFS()); err != nil {
+		t.Fatal(err)
+	}
+	if d := schemaDiff(catalogOf(t, p), catalogOf(t, clean)); len(d) > 0 {
+		t.Errorf("schema differs from a clean upgrade:\n%s", strings.Join(d, "\n"))
 	}
 }
 

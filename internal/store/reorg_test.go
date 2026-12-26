@@ -208,7 +208,7 @@ func TestRollbackLeavesWhatNeverSeeingThoseLedgersWould(t *testing.T) {
 				strings.Join(got[table], "\n  "), strings.Join(rows, "\n  "))
 		}
 	}
-	if n := countRows(t, url, `SELECT count(*) FROM reporters WHERE address = $1 AND NOT active AND deleted_at IS NOT NULL`, reorgNewcomer); n != 1 {
+	if n := countWhere(t, url, `SELECT count(*) FROM reporters WHERE address = $1 AND NOT active AND deleted_at IS NOT NULL`, reorgNewcomer); n != 1 {
 		t.Error("the reporter only the old chain registered is still active")
 	}
 
@@ -223,7 +223,7 @@ func TestRollbackLeavesWhatNeverSeeingThoseLedgersWould(t *testing.T) {
 	if err != nil || len(cps) != 2 || cps[0].Ledger != 100 {
 		t.Errorf("checkpoints = %+v, %v", cps, err)
 	}
-	if n := countRows(t, url, `SELECT count(*) FROM chain_reorgs WHERE ancestor_ledger = 100 AND checkpoint_ledger = 120
+	if n := countWhere(t, url, `SELECT count(*) FROM chain_reorgs WHERE ancestor_ledger = 100 AND checkpoint_ledger = 120
 		AND old_hash = 'old-120' AND new_hash = 'new-120' AND raw_events = 10`); n != 1 {
 		t.Error("the rollback was not recorded")
 	}
@@ -238,7 +238,7 @@ func TestRollbackLeavesWhatNeverSeeingThoseLedgersWould(t *testing.T) {
 	}
 }
 
-func countRows(t *testing.T, url, sql string, args ...any) int {
+func countWhere(t *testing.T, url, sql string, args ...any) int {
 	t.Helper()
 	var n int
 	if err := testPool(t, url).QueryRow(context.Background(), sql, args...).Scan(&n); err != nil {
@@ -276,7 +276,7 @@ func TestRollbackOfRowsWithoutEvents(t *testing.T) {
 	if res.SupplySnapshots != 1 || res.ReserveReports != 1 {
 		t.Fatalf("result = %+v", res)
 	}
-	if n := countRows(t, url, `SELECT count(*) FROM reserve_reports WHERE amount = 90`); n != 1 {
+	if n := countWhere(t, url, `SELECT count(*) FROM reserve_reports WHERE amount = 90`); n != 1 {
 		t.Error("the report from before the ancestor was deleted")
 	}
 	if _, err := s.Breakdown(ctx, "h90"); err != nil {
@@ -285,7 +285,7 @@ func TestRollbackOfRowsWithoutEvents(t *testing.T) {
 	if _, err := s.Breakdown(ctx, "h115"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("breakdown no snapshot backs: %v, want ErrNotFound", err)
 	}
-	if n := countRows(t, url, `SELECT count(*) FROM reporters WHERE address = 'GOLD' AND name = 'Old' AND NOT active`); n != 1 {
+	if n := countWhere(t, url, `SELECT count(*) FROM reporters WHERE address = 'GOLD' AND name = 'Old' AND NOT active`); n != 1 {
 		t.Error("a reporter with no stored events must stay, inactive, for the reconciler")
 	}
 	if ok, err := s.SaveChainReporter(ctx, coverage.Reporter{Address: "GOLD", Role: 3, Name: "Old"}); err != nil || !ok {

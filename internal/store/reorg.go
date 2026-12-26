@@ -345,9 +345,8 @@ func storedStateEvents(ctx context.Context, tx pgx.Tx) ([]any, error) {
 		}
 		topics = append(topics, topic)
 	}
-	rows, err := tx.Query(ctx, `
-		SELECT `+rawEventCols+` FROM raw_events
-		WHERE topics_xdr[1] = ANY($1) ORDER BY id COLLATE "C"`, topics)
+	rows, err := tx.Query(ctx, selectRawEvents+`
+		WHERE p.topics_xdr[1] = ANY($1) ORDER BY e.id COLLATE "C"`, topics)
 	if err != nil {
 		return nil, fmt.Errorf("read raw events: %w", err)
 	}

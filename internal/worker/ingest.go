@@ -82,12 +82,46 @@ type Ingester struct {
 	// still kept in raw_events, so a wider filter can be applied later with
 	// replay.
 	Events soroban.EventFilter
+	// BatchSize is the maximum number of events requested per getEvents page.
+	// Zero uses the default of 200. Raising it trades larger transactions for
+	// fewer RPC round trips.
+	BatchSize int
+	// FailoverCooldown is how long an endpoint that failed is skipped before
+	// failover tries it again. Zero retries failed endpoints on every call.
+	FailoverCooldown time.Duration
+	// Guard, when set, checks that RPC still serves the chain the index was
+	// built from and rolls back if it does not. Ingesters writing to the same
+	// store must share one.
+	Guard *ReorgGuard
+
+	// stored counts the events written by the current pass.
+	stored atomic.Int64
 
 	// mu guards the fields below: contract streams are ingested concurrently.
 	mu sync.Mutex
-	// currentRPC indexes the endpoint in RPCs that answered last.
-	currentRPC  int
-	reportTimes []time.Time
+	// currentRPC indexes the endpoint in RPCs that answered last. cooldownUntil
+	// holds the time each endpoint becomes eligible again after a failure.
+	currentRPC    int
+	cooldownUntil []time.Time
+	reportTimes   []time.Time
+}
+
+// pageLimit returns the configured event page size, falling back to the
+// default when BatchSize is unset.
+func (in *Ingester) pageLimit() int {
+	if in.BatchSize > 0 {
+		return in.BatchSize
+	}
+	return pageLimit
+}
+
+// batchSizeOrDefault returns n when positive, otherwise the default event page
+// size.
+func batchSizeOrDefault(n int) int {
+	if n > 0 {
+		return n
+	}
+	return pageLimit
 }
 
 // Run pulls every available page once. Call it on a ticker.
@@ -95,6 +129,22 @@ func (in *Ingester) Run(ctx context.Context) (spanErr error) {
 	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "ingest.run")
 	defer func() { finishWorkerSpan(span, spanErr) }()
 
+	return in.guarded(ctx, in.run)
+}
+
+// guarded runs one pass under Guard, or on its own without one.
+func (in *Ingester) guarded(ctx context.Context, pass func(context.Context) error) error {
+	if in.Guard == nil {
+		return pass(ctx)
+	}
+	return in.Guard.Do(ctx, func(ctx context.Context) (int, error) {
+		in.stored.Store(0)
+		err := pass(ctx)
+		return int(in.stored.Load()), err
+	})
+}
+
+func (in *Ingester) run(ctx context.Context) error {
 	contractIDs := uniqueStrings(in.ContractIDs)
 	if len(contractIDs) == 0 {
 		return nil
@@ -211,23 +261,36 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 			progress = fallback
 		}
 	}
+	if cursor != "" {
+		if _, err := protocol.ParseCursor(cursor); err != nil {
+			in.Log.Warn("ingest cursor is unreadable; resuming from last committed ledger",
+				"stream", cursorName, "cursor", cursor, "last_committed_ledger", progress.ScannedLedger, "error", err)
+			cursor = ""
+		}
+	}
 	recovered := false
+	limit := in.pageLimit()
 	for {
 		req := protocol.GetEventsRequest{
 			Filters: []protocol.EventFilter{{
 				EventType:   protocol.EventTypeSet{protocol.EventTypeContract: nil},
 				ContractIDs: contractIDs,
 			}},
-			Pagination: &protocol.PaginationOptions{Limit: pageLimit},
+			Pagination: &protocol.PaginationOptions{Limit: uint(limit)},
 		}
 		if cursor != "" {
 			c, err := protocol.ParseCursor(cursor)
 			if err != nil {
-				return fmt.Errorf("parse cursor %q: %w", cursor, err)
+				in.Log.Warn("ingest cursor is unreadable; resuming from last committed ledger",
+					"stream", cursorName, "cursor", cursor, "last_committed_ledger", progress.ScannedLedger, "error", err)
+				cursor = ""
 			}
-			req.Pagination.Cursor = &c
-		} else {
-			start, err := in.startLedger(ctx, contractIDs)
+			if cursor != "" {
+				req.Pagination.Cursor = &c
+			}
+		}
+		if cursor == "" {
+			start, err := in.startLedgerFrom(ctx, contractIDs, progress.ScannedLedger)
 			if err != nil {
 				return err
 			}
@@ -266,6 +329,7 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 		if err := in.Store.ApplyEvents(ctx, cursorName, resp.Cursor, resp.LatestLedger, raw, decoded); err != nil {
 			return fmt.Errorf("apply events: %w", err)
 		}
+		in.stored.Add(int64(len(raw)))
 		in.notifySupplyDrops(ctx, supplyDrops)
 		if resp.LatestLedger > 0 {
 			if resp.LatestLedger >= progress.ScannedLedger && progress.ScannedLedger > 0 {
@@ -290,7 +354,10 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 			in.Log.Info("ingested events", "stream", cursorName, "count", len(decoded), "latest_ledger", resp.LatestLedger)
 		}
 		cursor = resp.Cursor
-		if len(resp.Events) < pageLimit {
+		if c, err := protocol.ParseCursor(resp.Cursor); err == nil {
+			progress.ScannedLedger = c.Ledger
+		}
+		if len(resp.Events) < limit {
 			return nil
 		}
 	}
@@ -314,6 +381,10 @@ func (in *Ingester) countEvents(events []any) {
 			metrics.EventsIngestedTotal.WithLabelValues("reporter_revoked").Inc()
 		case soroban.StakeChanged:
 			metrics.EventsIngestedTotal.WithLabelValues("stake_changed").Inc()
+		case soroban.BondLocked:
+			metrics.EventsIngestedTotal.WithLabelValues("bond_locked").Inc()
+		case soroban.BondReleased:
+			metrics.EventsIngestedTotal.WithLabelValues("bond_released").Inc()
 		}
 	}
 }
@@ -351,6 +422,10 @@ func (in *Ingester) RunReporters(ctx context.Context) (spanErr error) {
 	if in.RegistryID == "" {
 		return errors.New("reporter registry id is not configured")
 	}
+	return in.guarded(ctx, in.runReporters)
+}
+
+func (in *Ingester) runReporters(ctx context.Context) error {
 	unlock, acquired, err := in.Store.TryIngestStreamLock(ctx, reporterCursorName)
 	if err != nil {
 		return fmt.Errorf("lock reporter stream: %w", err)
@@ -367,22 +442,28 @@ func (in *Ingester) RunReporters(ctx context.Context) (spanErr error) {
 	}
 	cursor := progress.Cursor
 	recovered := false
+	limit := in.pageLimit()
 	for {
 		req := protocol.GetEventsRequest{
 			Filters: []protocol.EventFilter{{
 				EventType:   protocol.EventTypeSet{protocol.EventTypeContract: nil},
 				ContractIDs: []string{in.RegistryID},
 			}},
-			Pagination: &protocol.PaginationOptions{Limit: pageLimit},
+			Pagination: &protocol.PaginationOptions{Limit: uint(limit)},
 		}
 		if cursor != "" {
 			c, err := protocol.ParseCursor(cursor)
 			if err != nil {
-				return fmt.Errorf("parse reporter cursor %q: %w", cursor, err)
+				in.Log.Warn("reporter cursor is unreadable; resuming from last committed ledger",
+					"cursor", cursor, "last_committed_ledger", progress.ScannedLedger, "error", err)
+				cursor = ""
 			}
-			req.Pagination.Cursor = &c
-		} else {
-			start, err := in.startLedger(ctx, []string{in.RegistryID})
+			if cursor != "" {
+				req.Pagination.Cursor = &c
+			}
+		}
+		if cursor == "" {
+			start, err := in.startLedgerFrom(ctx, []string{in.RegistryID}, progress.ScannedLedger)
 			if err != nil {
 				return err
 			}
@@ -415,7 +496,10 @@ func (in *Ingester) RunReporters(ctx context.Context) (spanErr error) {
 			in.Log.Info("indexed reporter events", "count", len(events), "latest_ledger", resp.LatestLedger)
 		}
 		cursor = resp.Cursor
-		if len(resp.Events) < pageLimit {
+		if c, err := protocol.ParseCursor(resp.Cursor); err == nil {
+			progress.ScannedLedger = c.Ledger
+		}
+		if len(resp.Events) < limit {
 			return nil
 		}
 	}
@@ -493,11 +577,14 @@ func decodePage(events []protocol.EventInfo, filter soroban.EventFilter) ([]soro
 	raw := make([]soroban.RawEvent, 0, len(events))
 	decoded := make([]any, 0, len(events))
 	for _, e := range events {
+		raw = append(raw, soroban.NewRawEvent(e))
 		ev, err := filter.Decode(e)
 		if err != nil {
-			return nil, nil, err
+			// Keep the event raw and carry it to the dead letter queue, so one
+			// malformed event cannot wedge the ingest cursor (#306).
+			decoded = append(decoded, soroban.NewFailedEvent(e, err))
+			continue
 		}
-		raw = append(raw, soroban.NewRawEvent(e))
 		if ev != nil {
 			decoded = append(decoded, ev)
 		}
@@ -505,13 +592,19 @@ func decodePage(events []protocol.EventInfo, filter soroban.EventFilter) ([]soro
 	return raw, decoded, nil
 }
 
-// startLedger clamps the configured start to RPC's retention window.
-func (in *Ingester) startLedger(ctx context.Context, contractIDs []string) (uint32, error) {
+// startLedgerFrom resolves the first ledger to request. committed, when set,
+// is the last ledger the store committed before a crash; resuming from it
+// instead of START_LEDGER skips history that is already indexed. ApplyEvents
+// is idempotent, so replaying the events of that ledger is safe.
+func (in *Ingester) startLedgerFrom(ctx context.Context, contractIDs []string, committed uint32) (uint32, error) {
 	latest, err := in.getLatestLedger(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("getLatestLedger: %w", err)
 	}
-	start := in.StartLedger
+	start := committed
+	if start == 0 {
+		start = in.StartLedger
+	}
 	if start == 0 || start > latest.Sequence {
 		start = latest.Sequence
 	}
@@ -561,14 +654,30 @@ func failover[T any](ctx context.Context, in *Ingester, call func(EventSource) (
 
 	in.mu.Lock()
 	start := in.currentRPC
+	now := time.Now()
 	in.mu.Unlock()
 	n := len(srcs)
-	var lastErr error
+	// Skip endpoints that failed within FailoverCooldown, unless every endpoint
+	// is cooling down; then try them all so an outage cannot pin ingestion to
+	// an empty candidate list.
+	order := make([]int, 0, n)
 	for i := range n {
 		idx := (start + i) % n
+		if !in.isCoolingDown(idx, now) {
+			order = append(order, idx)
+		}
+	}
+	if len(order) == 0 {
+		for i := range n {
+			order = append(order, (start+i)%n)
+		}
+	}
+	var lastErr error
+	for pos, idx := range order {
 		resp, err := call(srcs[idx])
 		if err == nil {
 			in.setCurrentRPC(idx)
+			in.clearCoolingDown(idx)
 			return resp, nil
 		}
 		if ctx.Err() != nil {
@@ -578,7 +687,8 @@ func failover[T any](ctx context.Context, in *Ingester, call func(EventSource) (
 			return zero, err
 		}
 		lastErr = err
-		next := (idx + 1) % n
+		in.setCoolingDown(idx, in.FailoverCooldown)
+		next := order[(pos+1)%len(order)]
 		in.Log.Warn("rpc endpoint connection failure, failing over to next endpoint",
 			"failed_endpoint", in.endpointName(idx),
 			"next_endpoint", in.endpointName(next),
@@ -587,6 +697,36 @@ func failover[T any](ctx context.Context, in *Ingester, call func(EventSource) (
 	}
 	in.setCurrentRPC(0)
 	return zero, fmt.Errorf("all %d RPC endpoints failed: %w", n, lastErr)
+}
+
+func (in *Ingester) isCoolingDown(idx int, now time.Time) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return idx < len(in.cooldownUntil) && now.Before(in.cooldownUntil[idx])
+}
+
+func (in *Ingester) setCoolingDown(idx int, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if len(in.cooldownUntil) < len(in.sources()) {
+		cooldown := make([]time.Time, len(in.sources()))
+		copy(cooldown, in.cooldownUntil)
+		in.cooldownUntil = cooldown
+	}
+	if idx < len(in.cooldownUntil) {
+		in.cooldownUntil[idx] = time.Now().Add(d)
+	}
+}
+
+func (in *Ingester) clearCoolingDown(idx int) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if idx < len(in.cooldownUntil) {
+		in.cooldownUntil[idx] = time.Time{}
+	}
 }
 
 func (in *Ingester) setCurrentRPC(idx int) {
