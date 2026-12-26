@@ -85,6 +85,12 @@ func reorgEvents(t *testing.T) *reorgHistory {
 		h.add(ledger, soroban.EventReservePosted, sac, rawMap("amount", i128(50), "as_of", rawU64(asOf),
 			"doc_hash", hash("dd"), "doc_uri", rawStr("https://example.com/r.pdf"), "reporter", account), soroban.U32Val(2))
 	}
+	bond := func(ledger uint32, name string, amount int64) {
+		h.add(ledger, name, sac, rawMap("amount", i128(amount), "disputer", newcomer), rawU64(1_795_000_000))
+	}
+	tags := func(ledger uint32, tag string) {
+		h.add(ledger, soroban.EventAssetTagsUpdated, sac, rawMap("tags", members(rawSym(tag))))
+	}
 	group := rawSym("stables")
 
 	h.add(10, soroban.EventAssetListed, sac, rawMap("code", rawStr("PUSD"), "issuer", account))
@@ -95,6 +101,10 @@ func reorgEvents(t *testing.T) *reorgHistory {
 	supply(20, 100, "b1")
 	report(21, 1_795_000_000)
 	h.add(30, soroban.EventReportDisputed, sac, rawMap("disputer", newcomer, "hold_until_ledger", soroban.U32Val(500)), rawU64(1_795_000_000))
+	bond(31, soroban.EventBondLocked, 70)
+	h.add(32, soroban.EventAssetAliased, sac, xdr.ScVal{Type: xdr.ScValTypeScvVoid}, newcomer)
+	tags(33, "fiat")
+	h.add(34, soroban.EventAssetFrozen, sac, rawMap("reason", rawStr("audit")))
 
 	h.add(101, soroban.EventAssetListed, other, rawMap("code", rawStr("GONE"), "issuer", account))
 	supply(102, 999, "b2")
@@ -106,6 +116,12 @@ func reorgEvents(t *testing.T) *reorgHistory {
 	h.add(108, soroban.EventAssetGroupSet, group, rawMap("members", members(sac, other), "min_coverage_bps", soroban.U32Val(1)))
 	h.add(109, soroban.EventGroupCoverageUpdated, group, rawMap("coverage_bps", soroban.U32Val(5), "covered", scBool(false)))
 	h.add(110, soroban.EventUpgradeExecuted, hash("aa"), rawMap())
+	bond(111, soroban.EventBondReleased, 70)
+	bond(112, soroban.EventBondLocked, 80)
+	h.add(113, soroban.EventAssetAliased, sac, xdr.ScVal{Type: xdr.ScValTypeScvVoid}, other)
+	tags(114, "gone")
+	// Freezing again keeps frozen_ledger, so only the event id shows it.
+	h.add(115, soroban.EventAssetFrozen, sac, rawMap("reason", rawStr("later")))
 	return h
 }
 
@@ -123,9 +139,10 @@ func indexedState(t *testing.T, url string) map[string][]string {
 	defer conn.Close(ctx)
 	out := map[string][]string{}
 	for table, drop := range map[string]string{
-		"raw_events": "", "assets": "", "supply_snapshots": "", "reserve_reports": "", "reporters": "",
+		"raw_events": "", "raw_event_payloads": "", "processed_events": "processed_at", "assets": "", "supply_snapshots": "", "reserve_reports": "", "reporters": "",
 		"reporter_stakes": "", "asset_groups": "", "asset_group_members": "", "asset_group_coverage": "",
-		"disputes": "id", "time_locked_actions": "", "contract_code_epochs": "observed_at",
+		"disputes": "id", "dispute_bonds": "id", "asset_aliases": "", "asset_tags": "", "asset_freezes": "",
+		"surplus_distributions": "", "time_locked_actions": "", "contract_code_epochs": "observed_at",
 		"asset_diversity": "computed_at", "latest_coverage": "",
 	} {
 		rows, err := conn.Query(ctx, `SELECT (to_jsonb(t) - $1::text)::text FROM `+table+` t ORDER BY 1`, drop)
@@ -193,7 +210,7 @@ func TestRollbackLeavesWhatNeverSeeingThoseLedgersWould(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res != (RollbackResult{RawEvents: 10, Assets: 1, SupplySnapshots: 1, ReserveReports: 1}) {
+	if res != (RollbackResult{RawEvents: 15, Assets: 1, SupplySnapshots: 1, ReserveReports: 1}) {
 		t.Errorf("result = %+v", res)
 	}
 	got := indexedState(t, url)
@@ -216,7 +233,7 @@ func TestRollbackLeavesWhatNeverSeeingThoseLedgersWould(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Cursor != endOfLedger(100) || p.ScannedLedger != 100 || p.EventLedger != 30 || !p.EventAt.Equal(reorgClosedAt(30)) {
+	if p.Cursor != endOfLedger(100) || p.ScannedLedger != 100 || p.EventLedger != 34 || !p.EventAt.Equal(reorgClosedAt(34)) {
 		t.Errorf("progress = %+v", p)
 	}
 	cps, err := s.LedgerCheckpoints(ctx)
@@ -224,7 +241,7 @@ func TestRollbackLeavesWhatNeverSeeingThoseLedgersWould(t *testing.T) {
 		t.Errorf("checkpoints = %+v, %v", cps, err)
 	}
 	if n := countWhere(t, url, `SELECT count(*) FROM chain_reorgs WHERE ancestor_ledger = 100 AND checkpoint_ledger = 120
-		AND old_hash = 'old-120' AND new_hash = 'new-120' AND raw_events = 10`); n != 1 {
+		AND old_hash = 'old-120' AND new_hash = 'new-120' AND raw_events = 15`); n != 1 {
 		t.Error("the rollback was not recorded")
 	}
 
@@ -235,6 +252,77 @@ func TestRollbackLeavesWhatNeverSeeingThoseLedgersWould(t *testing.T) {
 		if !slices.Equal(rows, reread[table]) {
 			t.Errorf("%s differs after reading the ledgers again", table)
 		}
+	}
+}
+
+// A snapshot is stored as the difference from the one before it, and one posted
+// later can sort earlier, so a rollback can delete from the middle.
+func TestRollbackKeepsTheAmountsOfOtherSnapshots(t *testing.T) {
+	ctx := context.Background()
+	s, url := openStore(t)
+	saveCheckpoints(t, s, 100, 120)
+	post := func(posted, at uint32, amount int64) {
+		t.Helper()
+		ev := soroban.SupplyPosted{Meta: soroban.Meta{ID: eventID(posted, 1), Ledger: posted, ClosedAt: reorgClosedAt(posted)},
+			SAC: rawTestSAC, Amount: big.NewInt(amount), AtLedger: at, BreakdownHash: fmt.Sprint("h", posted), Poster: rawTestAccount}
+		if err := s.ApplyEvents(ctx, LegacyIngestCursorName, endOfLedger(posted), posted, nil, []any{ev}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post(20, 10, 100)
+	post(40, 30, 175)
+	post(110, 5, 9)
+	post(111, 20, 4)
+	if _, err := s.RollbackReorg(ctx, testReorg()); err != nil {
+		t.Fatal(err)
+	}
+	history, err := s.SupplyHistory(ctx, rawTestSAC, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 2 || history[0].Amount.Int64() != 175 || history[1].Amount.Int64() != 100 {
+		t.Errorf("history = %+v", history)
+	}
+	if n := countWhere(t, url, `SELECT count(*) FROM supply_snapshots WHERE is_checkpoint`); n != 1 {
+		t.Errorf("%d checkpoints, want 1", n)
+	}
+}
+
+func TestRollbackWithEventsThatCouldNotBeDecoded(t *testing.T) {
+	ctx := context.Background()
+	s, url := openStore(t)
+	saveCheckpoints(t, s, 100, 120)
+	h := reorgEvents(t)
+	ingestPage(t, s, 120, h.events)
+	// Tags must be a vec: ingestion keeps the event raw and dead-letters it.
+	bad := &reorgHistory{t: t}
+	for _, ledger := range []uint32{40, 118} {
+		sac, err := soroban.AddressVal(rawTestSAC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad.add(ledger, soroban.EventAssetTagsUpdated, sac, rawMap("tags", soroban.U32Val(1)))
+	}
+	for _, e := range bad.events {
+		_, decodeErr := soroban.Decode(e)
+		if decodeErr == nil {
+			t.Fatal("the event decodes, so this test does not cover anything")
+		}
+		if err := s.ApplyEvents(ctx, LegacyIngestCursorName, endOfLedger(120), 120,
+			[]soroban.RawEvent{soroban.NewRawEvent(e)}, []any{soroban.NewFailedEvent(e, decodeErr)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.RollbackReorg(ctx, testReorg()); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []bool{true, false} {
+		if _, ok, err := s.GetEventDLQ(ctx, bad.events[i].ID); err != nil || ok != want {
+			t.Errorf("event of ledger %d in the queue: %v, %v; want %v", bad.events[i].Ledger, ok, err, want)
+		}
+	}
+	if n := countWhere(t, url, `SELECT count(*) FROM asset_tags WHERE tags = '{fiat}'`); n != 1 {
+		t.Error("the tags from before the ancestor were not restored")
 	}
 }
 

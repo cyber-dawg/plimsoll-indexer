@@ -93,8 +93,8 @@ func endOfLedger(ledger uint32) string {
 // ingest reads the replacement ledgers.
 //
 // Rows that log an event are deleted. Rows that hold current state (reporters,
-// stakes, asset groups) may have been overwritten by an undone event, so they
-// are rebuilt from the surviving raw events. A reporter with none (its history
+// stakes, asset groups, aliases, tags, freezes) may have been overwritten by an
+// undone event, so they are rebuilt from the surviving raw events. A reporter with none (its history
 // predates raw_events) is left inactive, not deleted, for the reconciler to
 // restore from the registry.
 //
@@ -133,13 +133,13 @@ func (s *Store) RollbackReorg(ctx context.Context, r Reorg) (RollbackResult, err
 	if err := reopenAfter(ctx, tx, ancestor, closed); err != nil {
 		return out, err
 	}
-	if err := rebuildStateAfter(ctx, tx, ancestor); err != nil {
+	end := endOfLedger(r.Ancestor.Ledger)
+	if err := rebuildStateAfter(ctx, tx, ancestor, end); err != nil {
 		return out, err
 	}
 
 	// A cursor still behind the ancestor (a stream catching up) must not be
 	// moved forward, so the cursor itself is compared, not the scanned ledger.
-	end := endOfLedger(r.Ancestor.Ledger)
 	if _, err := tx.Exec(ctx, `
 		UPDATE ingest_cursor SET cursor = $1, updated_at = now()
 		WHERE cursor COLLATE "C" > $1`, end); err != nil {
@@ -172,6 +172,7 @@ func (s *Store) RollbackReorg(ctx context.Context, r Reorg) (RollbackResult, err
 	if err := tx.Commit(ctx); err != nil {
 		return out, fmt.Errorf("commit rollback: %w", err)
 	}
+	s.invalidateCoverageCache(ctx)
 	return out, nil
 }
 
@@ -179,20 +180,13 @@ func (s *Store) RollbackReorg(ctx context.Context, r Reorg) (RollbackResult, err
 // brings what is derived from them back in step.
 func deleteAfter(ctx context.Context, tx pgx.Tx, ledger int64, closed time.Time) (RollbackResult, error) {
 	var out RollbackResult
-	rows, err := tx.Query(ctx, `
-		DELETE FROM supply_snapshots
-		WHERE posted_ledger > $1 OR (source = 'chain' AND posted_at > $2)
-		RETURNING breakdown_hash`, ledger, closed)
+	hashes, err := deleteSupplyAfter(ctx, tx, ledger, closed)
 	if err != nil {
-		return out, fmt.Errorf("roll back supply snapshots: %w", err)
-	}
-	hashes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return out, fmt.Errorf("roll back supply snapshots: %w", err)
+		return out, err
 	}
 	out.SupplySnapshots = int64(len(hashes))
 
-	rows, err = tx.Query(ctx, `
+	rows, err := tx.Query(ctx, `
 		DELETE FROM reserve_reports
 		WHERE posted_ledger > $1 OR (source = 'chain' AND posted_at > $2)
 		RETURNING sac`, ledger, closed)
@@ -211,7 +205,14 @@ func deleteAfter(ctx context.Context, tx pgx.Tx, ledger int64, closed time.Time)
 	}{
 		{"assets", `DELETE FROM assets WHERE listed_ledger > $1`, &out.Assets},
 		{"raw events", `DELETE FROM raw_events WHERE ledger > $1`, &out.RawEvents},
+		// The new chain can reuse an event id. One still marked as processed
+		// would be skipped, and one still dead-lettered would be retried with
+		// the old chain's data.
+		{"processed events", `DELETE FROM processed_events WHERE ledger > $1`, nil},
+		{"failed events", `DELETE FROM event_dlq WHERE ledger > $1`, nil},
+		{"surplus", `DELETE FROM surplus_distributions WHERE ledger > $1`, nil},
 		{"disputes", `DELETE FROM disputes WHERE opened_ledger > $1`, nil},
+		{"dispute bonds", `DELETE FROM dispute_bonds WHERE locked_ledger > $1`, nil},
 		{"group coverage", `DELETE FROM asset_group_coverage WHERE ledger > $1`, nil},
 		{"time-locked actions", `DELETE FROM time_locked_actions WHERE proposed_ledger > $1`, nil},
 		{"code epochs", `DELETE FROM contract_code_epochs WHERE ledger > $1`, nil},
@@ -223,6 +224,17 @@ func deleteAfter(ctx context.Context, tx pgx.Tx, ledger int64, closed time.Time)
 		if d.count != nil {
 			*d.count = tag.RowsAffected()
 		}
+	}
+
+	// A payload has the id of the first event that used it and is only shared
+	// with later ones, so those of the deleted events are now unused. Left
+	// behind, they would collide with a new event of the same id.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM raw_event_payloads p
+		WHERE p.id COLLATE "C" > $1
+		  AND NOT EXISTS (SELECT 1 FROM raw_events e WHERE e.payload_id = p.id)`,
+		endOfLedger(uint32(ledger))); err != nil {
+		return out, fmt.Errorf("roll back raw event payloads: %w", err)
 	}
 
 	// A breakdown is only served once a snapshot on chain backs it.
@@ -242,12 +254,66 @@ func deleteAfter(ctx context.Context, tx pgx.Tx, ledger int64, closed time.Time)
 	return out, nil
 }
 
+// deleteSupplyAfter deletes the supply snapshots posted after ledger and
+// returns their breakdown hashes. Most snapshots are stored as the difference
+// from the one before, so those that stay are encoded again.
+func deleteSupplyAfter(ctx context.Context, tx pgx.Tx, ledger int64, closed time.Time) ([]string, error) {
+	const after = `(posted_ledger > $1 OR (source = 'chain' AND posted_at > $2))`
+	rows, err := tx.Query(ctx, `SELECT DISTINCT sac FROM supply_snapshots WHERE `+after+` ORDER BY sac`, ledger, closed)
+	if err != nil {
+		return nil, fmt.Errorf("find supply snapshots to roll back: %w", err)
+	}
+	sacs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("find supply snapshots to roll back: %w", err)
+	}
+	var hashes []string
+	for _, sac := range sacs {
+		// The lock insertSupplySnapshot takes: the reconciler must not add a
+		// difference from a snapshot that is being deleted.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, sac); err != nil {
+			return nil, fmt.Errorf("lock supply snapshots for %s: %w", sac, err)
+		}
+		values, err := supplySnapshotValues(ctx, tx, sac)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := tx.Query(ctx, `
+			DELETE FROM supply_snapshots WHERE `+after+` AND sac = $3
+			RETURNING event_id, breakdown_hash`, ledger, closed, sac)
+		if err != nil {
+			return nil, fmt.Errorf("roll back supply snapshots: %w", err)
+		}
+		gone := map[string]bool{}
+		var id, hash string
+		if _, err := pgx.ForEachRow(rows, []any{&id, &hash}, func() error {
+			gone[id] = true
+			hashes = append(hashes, hash)
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("roll back supply snapshots: %w", err)
+		}
+		values = slices.DeleteFunc(values, func(v supplySnapshotValue) bool { return gone[v.eventID] })
+		if err := reencodeSupplySnapshotValues(ctx, tx, sac, values); err != nil {
+			return nil, err
+		}
+	}
+	return hashes, nil
+}
+
 // reopenAfter undoes, on rows that stay, what a later event did to them.
 func reopenAfter(ctx context.Context, tx pgx.Tx, ledger int64, closed time.Time) error {
 	if _, err := tx.Exec(ctx, `
 		UPDATE disputes SET status = 'open', resolution = '', resolved_ledger = NULL, resolved_at = NULL
 		WHERE resolved_ledger > $1`, ledger); err != nil {
 		return fmt.Errorf("reopen disputes: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE dispute_bonds
+		SET status = 'locked', released_event_id = NULL, released_ledger = NULL,
+		    released_at = NULL, released_tx_hash = NULL, released_amount = NULL
+		WHERE released_ledger > $1`, ledger); err != nil {
+		return fmt.Errorf("reopen dispute bonds: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE time_locked_actions
@@ -263,10 +329,10 @@ func reopenAfter(ctx context.Context, tx pgx.Tx, ledger int64, closed time.Time)
 }
 
 // rebuildStateAfter resets the current-state rows last written after ledger and
-// replays the surviving events about them.
-func rebuildStateAfter(ctx context.Context, tx pgx.Tx, ledger int64) error {
-	affected := func(what, sql string) (map[string]bool, error) {
-		rows, err := tx.Query(ctx, sql, ledger)
+// replays the surviving events about them. end is the last event id of ledger.
+func rebuildStateAfter(ctx context.Context, tx pgx.Tx, ledger int64, end string) error {
+	affected := func(what, sql string, after any) (map[string]bool, error) {
+		rows, err := tx.Query(ctx, sql, after)
 		if err != nil {
 			return nil, fmt.Errorf("reset %s: %w", what, err)
 		}
@@ -284,19 +350,33 @@ func rebuildStateAfter(ctx context.Context, tx pgx.Tx, ledger int64) error {
 		UPDATE reporters
 		SET active = false, deleted_at = now(), display_name = NULL, website_uri = NULL, contact_hash = NULL,
 		    updated_ledger = 0, updated_event_id = '', updated_at = now()
-		WHERE updated_ledger > $1 RETURNING address`)
+		WHERE updated_ledger > $1 RETURNING address`, ledger)
 	if err != nil {
 		return err
 	}
-	stakes, err := affected("stakes", `DELETE FROM reporter_stakes WHERE updated_ledger > $1 RETURNING address`)
+	stakes, err := affected("stakes", `DELETE FROM reporter_stakes WHERE updated_ledger > $1 RETURNING address`, ledger)
 	if err != nil {
 		return err
 	}
-	groups, err := affected("asset groups", `DELETE FROM asset_groups WHERE updated_ledger > $1 RETURNING group_id`)
+	groups, err := affected("asset groups", `DELETE FROM asset_groups WHERE updated_ledger > $1 RETURNING group_id`, ledger)
 	if err != nil {
 		return err
 	}
-	if len(reporters)+len(stakes)+len(groups) == 0 {
+	aliases, err := affected("asset aliases", `DELETE FROM asset_aliases WHERE event_id COLLATE "C" > $1 RETURNING old_sac`, end)
+	if err != nil {
+		return err
+	}
+	tags, err := affected("asset tags", `DELETE FROM asset_tags WHERE event_id COLLATE "C" > $1 RETURNING sac`, end)
+	if err != nil {
+		return err
+	}
+	// By event, not by ledger: freezing a frozen asset again keeps the ledger
+	// the freeze began at.
+	freezes, err := affected("asset freezes", `DELETE FROM asset_freezes WHERE event_id COLLATE "C" > $1 RETURNING sac`, end)
+	if err != nil {
+		return err
+	}
+	if len(reporters)+len(stakes)+len(groups)+len(aliases)+len(tags)+len(freezes) == 0 {
 		return nil
 	}
 
@@ -319,6 +399,14 @@ func rebuildStateAfter(ctx context.Context, tx pgx.Tx, ledger int64) error {
 			replay = groups[e.GroupID]
 		case soroban.AssetGroupRemoved:
 			replay = groups[e.GroupID]
+		case soroban.AssetAliased:
+			replay = aliases[e.Old]
+		case soroban.AssetTagsUpdated:
+			replay = tags[e.SAC]
+		case soroban.AssetFrozen:
+			replay = freezes[e.SAC]
+		case soroban.AssetUnfrozen:
+			replay = freezes[e.SAC]
 		}
 		if !replay {
 			continue
@@ -337,6 +425,7 @@ func storedStateEvents(ctx context.Context, tx pgx.Tx) ([]any, error) {
 	for _, name := range []string{
 		soroban.EventReporterSet, soroban.EventReporterMetadataUpdated, soroban.EventReporterRevoked,
 		soroban.EventStakeChanged, soroban.EventAssetGroupSet, soroban.EventAssetGroupRemoved,
+		soroban.EventAssetAliased, soroban.EventAssetTagsUpdated, soroban.EventAssetFrozen, soroban.EventAssetUnfrozen,
 	} {
 		sym := xdr.ScSymbol(name)
 		topic, err := xdr.MarshalBase64(xdr.ScVal{Type: xdr.ScValTypeScvSymbol, Sym: &sym})
@@ -356,11 +445,9 @@ func storedStateEvents(ctx context.Context, tx pgx.Tx) ([]any, error) {
 	}
 	out := make([]any, 0, len(raw))
 	for _, r := range raw {
-		ev, err := soroban.Decode(r.Info())
-		if err != nil {
-			return nil, fmt.Errorf("rebuild state: %w", err)
-		}
-		if ev != nil {
+		// Ingestion keeps an event it cannot decode in raw_events and never
+		// applies it, so it changed no state and must not stop a rollback.
+		if ev, err := soroban.Decode(r.Info()); err == nil && ev != nil {
 			out = append(out, ev)
 		}
 	}
