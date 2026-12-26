@@ -108,6 +108,13 @@ const backupCheckInterval = 15 * time.Minute
 func runMultiNetwork(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) error {
 	log := loggers.base
 	log.Info("starting multi-network indexer", "version", build.Version)
+	// Both networks write to one database, and ledger checkpoints do not say
+	// which network they belong to: each guard would take the other network's
+	// ledgers for a replaced chain and roll them back.
+	if cfg.ReorgMaxDepth > 0 {
+		log.Warn("reorg detection is not supported with several networks in one database; disabling it")
+		cfg.ReorgMaxDepth = 0
+	}
 
 	testnetCfg := cfg
 	testnetCfg.RPCURL = cfg.TestnetRPCURL
@@ -345,7 +352,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 			Now:      time.Now,
 		}
 	} else {
-		ingestLog.Info("reorg detection disabled (REORG_MAX_DEPTH=0)")
+		ingestLog.Info("reorg detection disabled")
 	}
 	if !cfg.EventFilter.All() {
 		ingestLog.Info("event filter enabled", "event_types", cfg.EventFilter.Names())
